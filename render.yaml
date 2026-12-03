@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: ludo-partner
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: AUTHKEY_API_KEY
+        sync: false
+      - key: AUTHKEY_CHANNEL
+        value: sms
+      - key: AUTHKEY_SID
+        sync: false
+      - key: AUTHKEY_WID
+        sync: false
+      - key: AUTHKEY_COUNTRY_CODE
+        value: "91"
+      - key: AUTHKEY_OTP_VAR
+        value: otp
+      - key: AUTHKEY_USE_2FA
+        value: "false"
