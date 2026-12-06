@@ -1,13 +1,14 @@
 {
   "name": "ludo-partner-app",
-  "version": "1.0.0",
-  "description": "Deployment-ready Ludo Partner app with mobile login, partner invites, 8-gift powerups & auto-refill, and chat history.",
+  "version": "1.1.0",
+  "description": "Deployment-ready Ludo Partner app with mobile PIN+DOB auth, optional PostgreSQL cloud DB, stranger matchmaking, 8-gift powerups, and chat.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
     "express": "^4.21.0",
+    "pg": "^8.13.1",
     "socket.io": "^4.8.1"
   },
   "engines": {

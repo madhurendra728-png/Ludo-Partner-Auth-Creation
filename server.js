@@ -3,6 +3,7 @@ const http = require('http');
 const path = require('path');
 const crypto = require('crypto');
 const { Server } = require('socket.io');
+const { Pool } = require('pg');
 
 const app = express();
 const server = http.createServer(app);
@@ -20,24 +21,48 @@ app.use((req, res, next) => {
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Authkey.io Configuration (set in Render / hosting environment variables)
-const AUTHKEY_API_KEY = (process.env.AUTHKEY_API_KEY || '').trim();
-const AUTHKEY_SID = (process.env.AUTHKEY_SID || '').trim(); // SMS Template ID
-const AUTHKEY_WID = (process.env.AUTHKEY_WID || '').trim(); // WhatsApp Template ID
-const AUTHKEY_DEFAULT_CHANNEL = (process.env.AUTHKEY_CHANNEL || 'sms').toLowerCase();
-const AUTHKEY_COUNTRY_CODE = (process.env.AUTHKEY_COUNTRY_CODE || '91').replace(/\D/g, '') || '91';
-const AUTHKEY_OTP_VAR = (process.env.AUTHKEY_OTP_VAR || 'otp').trim();
-const AUTHKEY_USE_2FA = String(process.env.AUTHKEY_USE_2FA || 'false').toLowerCase() === 'true';
+// Optional Cloud PostgreSQL (Neon / Supabase / Render Postgres) via DATABASE_URL
+const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
+let pgPool = null;
+let dbReady = false;
 
-// In-memory stores (swap for Redis/PostgreSQL in multi-instance production)
+async function initDatabase() {
+  if (!DATABASE_URL) {
+    console.log('DATABASE_URL not set; using in-memory user store.');
+    return;
+  }
+  try {
+    const isLocal = DATABASE_URL.includes('localhost') || DATABASE_URL.includes('127.0.0.1');
+    pgPool = new Pool({
+      connectionString: DATABASE_URL,
+      ssl: isLocal ? false : { rejectUnauthorized: false }
+    });
+    await pgPool.query(`
+      CREATE TABLE IF NOT EXISTS ludo_users (
+        phone VARCHAR(15) PRIMARY KEY,
+        name VARCHAR(40) NOT NULL,
+        pin_hash TEXT NOT NULL,
+        dob_hash TEXT NOT NULL,
+        failed_attempts INT DEFAULT 0,
+        locked_until BIGINT DEFAULT 0,
+        created_at BIGINT NOT NULL
+      );
+    `);
+    dbReady = true;
+    console.log('Connected to PostgreSQL cloud database (ludo_users ready).');
+  } catch (err) {
+    console.error('PostgreSQL init error (falling back to in-memory store):', err.message);
+    pgPool = null;
+    dbReady = false;
+  }
+}
+initDatabase();
+
+// In-memory fallback & live room stores
+const usersStore = new Map();
 const rooms = new Map();
 const chatHistoryStore = new Map();
-const otpStore = new Map();
-const matchQueue = []; // [{ socketId, user, queuedAt }]
-
-const OTP_TTL_MS = 5 * 60 * 1000;
-const OTP_COOLDOWN_MS = 30 * 1000;
-const OTP_MAX_ATTEMPTS = 5;
+const matchQueue = []; // [{ socketId, user, gameType, queuedAt }]
 
 function normalizePhone(raw) {
   const digits = String(raw || '').replace(/\D/g, '');
@@ -50,170 +75,200 @@ function isValidIndianPhone(phone) {
   return /^[6-9]\d{9}$/.test(phone) && !/^(\d)\1{9}$/.test(phone);
 }
 
-app.get('/health', (_req, res) => {
+function isValidPin(pin) {
+  return /^\d{4,6}$/.test(String(pin || '').trim());
+}
+
+function isValidDob(dob) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(dob || '').trim());
+}
+
+function hashSecret(value, salt = crypto.randomBytes(16).toString('hex')) {
+  const derived = crypto.scryptSync(String(value), salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifySecret(value, stored) {
+  if (!stored || !stored.includes(':')) return false;
+  const [salt, expectedHex] = stored.split(':');
+  const derived = crypto.scryptSync(String(value), salt, 32);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+async function dbGetUser(phone) {
+  if (dbReady && pgPool) {
+    const { rows } = await pgPool.query(
+      'SELECT phone, name, pin_hash AS "pinHash", dob_hash AS "dobHash", failed_attempts AS "failedAttempts", locked_until AS "lockedUntil", created_at AS "createdAt" FROM ludo_users WHERE phone = $1',
+      [phone]
+    );
+    if (!rows[0]) return null;
+    return {
+      ...rows[0],
+      failedAttempts: Number(rows[0].failedAttempts || 0),
+      lockedUntil: Number(rows[0].lockedUntil || 0),
+      createdAt: Number(rows[0].createdAt || 0)
+    };
+  }
+  return usersStore.get(phone) || null;
+}
+
+async function dbCreateUser(user) {
+  if (dbReady && pgPool) {
+    await pgPool.query(
+      'INSERT INTO ludo_users (phone, name, pin_hash, dob_hash, failed_attempts, locked_until, created_at) VALUES ($1, $2, $3, $4, 0, 0, $5)',
+      [user.phone, user.name, user.pinHash, user.dobHash, user.createdAt]
+    );
+    return;
+  }
+  usersStore.set(user.phone, user);
+}
+
+async function dbUpdateAttempts(phone, failedAttempts, lockedUntil) {
+  if (dbReady && pgPool) {
+    await pgPool.query(
+      'UPDATE ludo_users SET failed_attempts = $1, locked_until = $2 WHERE phone = $3',
+      [failedAttempts, lockedUntil, phone]
+    );
+    return;
+  }
+  const u = usersStore.get(phone);
+  if (u) { u.failedAttempts = failedAttempts; u.lockedUntil = lockedUntil; }
+}
+
+async function dbUpdatePin(phone, pinHash) {
+  if (dbReady && pgPool) {
+    await pgPool.query(
+      'UPDATE ludo_users SET pin_hash = $1, failed_attempts = 0, locked_until = 0 WHERE phone = $2',
+      [pinHash, phone]
+    );
+    return;
+  }
+  const u = usersStore.get(phone);
+  if (u) { u.pinHash = pinHash; u.failedAttempts = 0; u.lockedUntil = 0; }
+}
+
+app.get('/health', async (_req, res) => {
+  let usersCount = usersStore.size;
+  if (dbReady && pgPool) {
+    try {
+      const r = await pgPool.query('SELECT COUNT(*)::int AS cnt FROM ludo_users');
+      usersCount = r.rows[0]?.cnt ?? 0;
+    } catch {}
+  }
   res.json({
     ok: true,
+    authMode: 'pin-dob',
+    database: dbReady ? 'postgres' : 'memory',
+    usersCount,
     rooms: rooms.size,
-    queueSize: matchQueue.length,
-    authkeyConfigured: Boolean(AUTHKEY_API_KEY),
-    channels: {
-      sms: Boolean(AUTHKEY_API_KEY && AUTHKEY_SID),
-      whatsapp: Boolean(AUTHKEY_API_KEY && AUTHKEY_WID)
-    }
+    queueSize: matchQueue.length
   });
 });
 
-app.get('/api/otp/status', (_req, res) => {
-  res.json({
-    configured: Boolean(AUTHKEY_API_KEY),
-    defaultChannel: AUTHKEY_DEFAULT_CHANNEL,
-    smsReady: Boolean(AUTHKEY_API_KEY && AUTHKEY_SID),
-    whatsappReady: Boolean(AUTHKEY_API_KEY && AUTHKEY_WID)
-  });
-});
-
-app.post('/api/otp/send', async (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   try {
     const phone = normalizePhone(req.body?.phone);
-    const name = String(req.body?.name || 'Player').trim().slice(0, 40) || 'Player';
-    const requestedChannel = String(req.body?.channel || AUTHKEY_DEFAULT_CHANNEL).toLowerCase();
-    const channel = requestedChannel === 'whatsapp' ? 'whatsapp' : 'sms';
+    const name = String(req.body?.name || '').trim().slice(0, 24);
+    const pin = String(req.body?.pin || '').trim();
+    const dob = String(req.body?.dob || '').trim();
 
     if (!isValidIndianPhone(phone)) {
       return res.status(400).json({ ok: false, error: 'Enter a valid 10-digit Indian mobile number.' });
     }
-
-    const existing = otpStore.get(phone);
-    if (existing && Date.now() - existing.lastSentAt < OTP_COOLDOWN_MS) {
-      const waitSec = Math.ceil((OTP_COOLDOWN_MS - (Date.now() - existing.lastSentAt)) / 1000);
-      return res.status(429).json({ ok: false, error: `Please wait ${waitSec}s before requesting another OTP.`, waitSec });
+    if (!isValidPin(pin)) {
+      return res.status(400).json({ ok: false, error: 'Passkey must be 4 to 6 numeric digits.' });
+    }
+    if (!isValidDob(dob)) {
+      return res.status(400).json({ ok: false, error: 'Select a valid Date of Birth.' });
     }
 
-    const otp = String(crypto.randomInt(1000, 10000));
-
-    // Demo fallback if AUTHKEY_API_KEY is not configured yet
-    if (!AUTHKEY_API_KEY) {
-      otpStore.set(phone, { otp, channel, logId: null, expiresAt: Date.now() + OTP_TTL_MS, lastSentAt: Date.now(), attempts: 0 });
-      return res.json({ ok: true, mode: 'demo', channel, otp, expiresIn: 300 });
+    const existing = await dbGetUser(phone);
+    if (existing) {
+      return res.status(409).json({ ok: false, error: 'Number already registered. Please Login or Reset Passkey.' });
     }
 
-    if (channel === 'whatsapp') {
-      if (!AUTHKEY_WID) {
-        return res.status(400).json({ ok: false, error: 'AUTHKEY_WID is not configured on the server for WhatsApp OTP.' });
-      }
-      const params = new URLSearchParams({
-        authkey: AUTHKEY_API_KEY,
-        mobile: phone,
-        country_code: AUTHKEY_COUNTRY_CODE,
-        wid: AUTHKEY_WID,
-        [AUTHKEY_OTP_VAR]: otp,
-        name
-      });
-      const resp = await fetch(`https://console.authkey.io/restapi/request.php?${params.toString()}`);
-      const text = await resp.text();
-      if (!resp.ok) {
-        return res.status(502).json({ ok: false, error: `Authkey WhatsApp error (${resp.status})`, details: text });
-      }
-      otpStore.set(phone, { otp, channel: 'whatsapp', logId: null, expiresAt: Date.now() + OTP_TTL_MS, lastSentAt: Date.now(), attempts: 0 });
-      return res.json({ ok: true, mode: 'live', channel: 'whatsapp', expiresIn: 300 });
-    }
-
-    // SMS channel via Authkey.io
-    if (!AUTHKEY_SID) {
-      return res.status(400).json({ ok: false, error: 'AUTHKEY_SID is not configured on the server for SMS OTP.' });
-    }
-
-    const params = new URLSearchParams({
-      authkey: AUTHKEY_API_KEY,
-      mobile: phone,
-      country_code: AUTHKEY_COUNTRY_CODE,
-      sid: AUTHKEY_SID
+    const finalName = name || `Player ${phone.slice(-4)}`;
+    await dbCreateUser({
+      name: finalName,
+      phone,
+      pinHash: hashSecret(pin),
+      dobHash: hashSecret(dob),
+      failedAttempts: 0,
+      lockedUntil: 0,
+      createdAt: Date.now()
     });
 
-    if (!AUTHKEY_USE_2FA) {
-      params.set(AUTHKEY_OTP_VAR, otp);
-      params.set('name', name);
-    }
-
-    const resp = await fetch(`https://api.authkey.io/request?${params.toString()}`);
-    const rawText = await resp.text();
-    let parsed = {};
-    try { parsed = JSON.parse(rawText); } catch (_) {}
-
-    if (!resp.ok) {
-      return res.status(502).json({ ok: false, error: `Authkey SMS error (${resp.status})`, details: rawText });
-    }
-
-    if (AUTHKEY_USE_2FA && !parsed.LogID) {
-      return res.status(502).json({ ok: false, error: parsed.Message || 'Authkey 2FA did not return a LogID.' });
-    }
-
-    otpStore.set(phone, {
-      otp: AUTHKEY_USE_2FA ? null : otp,
-      channel: 'sms',
-      logId: parsed.LogID || null,
-      expiresAt: Date.now() + OTP_TTL_MS,
-      lastSentAt: Date.now(),
-      attempts: 0
-    });
-
-    return res.json({ ok: true, mode: 'live', channel: 'sms', expiresIn: 300 });
+    return res.json({ ok: true, user: { name: finalName, phone } });
   } catch (err) {
-    console.error('OTP send error:', err);
-    return res.status(500).json({ ok: false, error: 'Failed to send OTP. Check server logs.' });
+    console.error('Register error:', err);
+    return res.status(500).json({ ok: false, error: 'Registration failed on server.' });
   }
 });
 
-app.post('/api/otp/verify', async (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   try {
     const phone = normalizePhone(req.body?.phone);
-    const otp = String(req.body?.otp || '').trim();
+    const pin = String(req.body?.pin || '').trim();
 
-    if (!isValidIndianPhone(phone) || !/^\d{4,6}$/.test(otp)) {
-      return res.status(400).json({ ok: false, verified: false, error: 'Enter a valid mobile number and OTP.' });
+    if (!isValidIndianPhone(phone) || !isValidPin(pin)) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid 10-digit mobile number and 4–6 digit passkey.' });
     }
 
-    const record = otpStore.get(phone);
-    if (!record) {
-      return res.status(400).json({ ok: false, verified: false, error: 'No active OTP found. Please request a new OTP.' });
+    const user = await dbGetUser(phone);
+    if (!user) {
+      return res.status(404).json({ ok: false, error: 'Account not found. Tap Create Account to register.' });
     }
 
-    if (Date.now() > record.expiresAt) {
-      otpStore.delete(phone);
-      return res.status(400).json({ ok: false, verified: false, error: 'OTP expired. Please request a new OTP.' });
+    if (user.lockedUntil && Date.now() < user.lockedUntil) {
+      const mins = Math.ceil((user.lockedUntil - Date.now()) / 60000);
+      return res.status(429).json({ ok: false, error: `Too many wrong attempts. Try again in ${mins} min or reset with DOB.` });
     }
 
-    record.attempts += 1;
-    if (record.attempts > OTP_MAX_ATTEMPTS) {
-      otpStore.delete(phone);
-      return res.status(429).json({ ok: false, verified: false, error: 'Too many wrong attempts. Request a new OTP.' });
-    }
-
-    if (AUTHKEY_USE_2FA && record.logId && AUTHKEY_API_KEY) {
-      const verifyParams = new URLSearchParams({
-        authkey: AUTHKEY_API_KEY,
-        channel: record.channel.toUpperCase(),
-        otp,
-        logid: record.logId
-      });
-      const resp = await fetch(`https://console.authkey.io/api/2fa_verify.php?${verifyParams.toString()}`);
-      const data = await resp.json().catch(() => ({}));
-      if (!data.status) {
-        return res.status(400).json({ ok: false, verified: false, error: data.message || 'Invalid OTP.' });
+    if (!verifySecret(pin, user.pinHash)) {
+      let failed = (user.failedAttempts || 0) + 1;
+      let lockedUntil = 0;
+      if (failed >= 5) {
+        lockedUntil = Date.now() + 5 * 60 * 1000;
+        failed = 0;
       }
-      otpStore.delete(phone);
-      return res.json({ ok: true, verified: true, phone });
+      await dbUpdateAttempts(phone, failed, lockedUntil);
+      return res.status(401).json({ ok: false, error: 'Incorrect passkey. Use Forgot Passkey (DOB) if needed.' });
     }
 
-    if (record.otp !== otp) {
-      return res.status(400).json({ ok: false, verified: false, error: 'Invalid OTP.' });
-    }
-
-    otpStore.delete(phone);
-    return res.json({ ok: true, verified: true, phone });
+    await dbUpdateAttempts(phone, 0, 0);
+    return res.json({ ok: true, user: { name: user.name, phone: user.phone } });
   } catch (err) {
-    console.error('OTP verify error:', err);
-    return res.status(500).json({ ok: false, verified: false, error: 'OTP verification failed.' });
+    console.error('Login error:', err);
+    return res.status(500).json({ ok: false, error: 'Login failed on server.' });
+  }
+});
+
+app.post('/api/auth/reset-pin', async (req, res) => {
+  try {
+    const phone = normalizePhone(req.body?.phone);
+    const dob = String(req.body?.dob || '').trim();
+    const newPin = String(req.body?.newPin || '').trim();
+
+    if (!isValidIndianPhone(phone) || !isValidDob(dob) || !isValidPin(newPin)) {
+      return res.status(400).json({ ok: false, error: 'Enter mobile number, valid DOB, and a 4–6 digit new passkey.' });
+    }
+
+    const user = await dbGetUser(phone);
+    if (!user) {
+      return res.status(404).json({ ok: false, error: 'Account not found for this mobile number.' });
+    }
+
+    if (!verifySecret(dob, user.dobHash)) {
+      return res.status(401).json({ ok: false, error: 'Date of Birth does not match our record.' });
+    }
+
+    await dbUpdatePin(phone, hashSecret(newPin));
+    return res.json({ ok: true, user: { name: user.name, phone: user.phone }, message: 'Passkey updated successfully.' });
+  } catch (err) {
+    console.error('Reset PIN error:', err);
+    return res.status(500).json({ ok: false, error: 'Passkey reset failed on server.' });
   }
 });
 
@@ -262,7 +317,6 @@ io.on('connection', (socket) => {
     };
     removeFromQueue(socket.id);
 
-    // Find an active waiting opponent with matching gameType
     let opponentEntry = null;
     for (let i = 0; i < matchQueue.length; i++) {
       const candidate = matchQueue[i];
